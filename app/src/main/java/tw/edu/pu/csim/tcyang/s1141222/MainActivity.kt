@@ -1,6 +1,5 @@
 package tw.edu.pu.csim.tcyang.s1141222
 
-
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,12 +23,30 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.Stroke as ComposeStroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.common.model.RemoteModelManager
+import com.google.mlkit.vision.digitalink.DigitalInkRecognition
+import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModel
+import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModelIdentifier
+import com.google.mlkit.vision.digitalink.DigitalInkRecognizerOptions
+import com.google.mlkit.vision.digitalink.Ink
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import tw.edu.pu.csim.tcyang.s1141222.ui.theme.S1141222Theme
+
+private data class AnimalItem(
+    val resId: Int,
+    val code: String,
+    val label: String
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,13 +65,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-
-
-private data class AnimalItem(
-    val resId: Int,
-    val label: String
-)
-
 @Composable
 fun AnimalDoodleScreen(
     userName: String,
@@ -62,24 +72,30 @@ fun AnimalDoodleScreen(
 ) {
     val animals = remember {
         listOf(
-            AnimalItem(R.drawable.fish, "幸福魚 (fish)"),
-            AnimalItem(R.drawable.sheep, "喜樂羊 (sheep)"),
-            AnimalItem(R.drawable.dove, "平安鴿 (dove)")
+            AnimalItem(R.drawable.fish, "fish", "幸福魚 (fish)"),
+            AnimalItem(R.drawable.sheep, "sheep", "喜樂羊 (sheep)"),
+            AnimalItem(R.drawable.dove, "dove", "平安鴿 (dove)")
         )
     }
-    var selectedAnimal by remember { mutableStateOf<AnimalItem?>(null) }
-    var statusText by remember { mutableStateOf("請在畫布塗鴉，再按「辨識」") }
+
+    var selectedAnimal by remember { mutableStateOf<AnimalItem?>(animals.first()) }
+    var statusText by remember { mutableStateOf("請先塗鴉") }
+    var isRecognizing by remember { mutableStateOf(false) }
 
     val paths = remember { mutableStateListOf<Path>() }
     var currentPath by remember { mutableStateOf<Path?>(null) }
+
+    val inkStrokes = remember { mutableStateListOf<Ink.Stroke>() }
+    val currentStrokePoints = remember { mutableStateListOf<Ink.Point>() }
+
     var redrawTrigger by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
 
     Row(
         modifier = modifier
             .fillMaxSize()
             .padding(12.dp)
     ) {
-
         Column(
             modifier = Modifier
                 .width(210.dp)
@@ -88,7 +104,9 @@ fun AnimalDoodleScreen(
         ) {
             Text(text = "動物塗鴉 ($userName)")
             Spacer(modifier = Modifier.height(4.dp))
-            Text(text = selectedAnimal?.let { "請畫出 ${it.label}" } ?: "上下捲動，點選動物")
+            Text(
+                text = selectedAnimal?.let { "請畫出 ${it.label}" } ?: "上下捲動，點選動物"
+            )
             Spacer(modifier = Modifier.height(8.dp))
 
             LazyColumn(
@@ -110,7 +128,9 @@ fun AnimalDoodleScreen(
                             )
                             .clickable {
                                 selectedAnimal = animal
-                                statusText = "請畫出 ${animal.label}"
+                                if (inkStrokes.isEmpty() && currentStrokePoints.isEmpty()) {
+                                    statusText = "請先塗鴉"
+                                }
                             }
                     )
                 }
@@ -127,23 +147,51 @@ fun AnimalDoodleScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Button(onClick = {
-                    statusText = when {
-                        paths.isEmpty() -> "尚未塗鴉"
-                        selectedAnimal == null -> "請先點選左側動物"
-                        else -> "已送出 ${selectedAnimal!!.label} 辨識"
+                Button(
+                    enabled = !isRecognizing,
+                    onClick = {
+                        if (inkStrokes.isEmpty()) {
+                            statusText = "請先塗鴉"
+                            return@Button
+                        }
+
+                        val targetCode = selectedAnimal?.code
+                        val ink = Ink.builder().apply {
+                            inkStrokes.forEach { addStroke(it) }
+                        }.build()
+
+                        isRecognizing = true
+                        statusText = "辨識中..."
+
+                        scope.launch {
+                            val predictedLabel = try {
+                                recognizeSketch(ink)
+                            } catch (e: Exception) {
+                                "辨識失敗: ${e.message ?: "未知錯誤"}"
+                            }
+                            statusText = if (predictedLabel.startsWith("辨識失敗:")) {
+                                predictedLabel
+                            } else {
+                                formatRecognitionMessage(targetCode, predictedLabel)
+                            }
+                            isRecognizing = false
+                        }
                     }
-                }) {
+                ) {
                     Text("辨識")
                 }
 
-                Button(onClick = {
-                    paths.clear()
-                    currentPath = null
-                    redrawTrigger++
-                    statusText = selectedAnimal?.let { "請畫出 ${it.label}" }
-                        ?: "請在畫布塗鴉，再按「辨識」"
-                }) {
+                Button(
+                    enabled = !isRecognizing,
+                    onClick = {
+                        paths.clear()
+                        currentPath = null
+                        inkStrokes.clear()
+                        currentStrokePoints.clear()
+                        redrawTrigger++
+                        statusText = "請先塗鴉"
+                    }
+                ) {
                     Text("清除")
                 }
 
@@ -160,17 +208,37 @@ fun AnimalDoodleScreen(
                     .pointerInput(Unit) {
                         detectDragGestures(
                             onDragStart = { offset ->
+                                val now = System.currentTimeMillis()
                                 val p = Path().apply { moveTo(offset.x, offset.y) }
                                 currentPath = p
                                 paths.add(p)
+
+                                currentStrokePoints.clear()
+                                currentStrokePoints.add(Ink.Point.create(offset.x, offset.y, now))
                                 redrawTrigger++
                             },
                             onDrag = { change, _ ->
                                 change.consume()
+                                val now = System.currentTimeMillis()
                                 currentPath?.lineTo(change.position.x, change.position.y)
+                                currentStrokePoints.add(
+                                    Ink.Point.create(change.position.x, change.position.y, now)
+                                )
                                 redrawTrigger++
                             },
                             onDragEnd = {
+                                if (currentStrokePoints.isNotEmpty()) {
+                                    val stroke = Ink.Stroke.builder().apply {
+                                        currentStrokePoints.forEach { addPoint(it) }
+                                    }.build()
+                                    inkStrokes.add(stroke)
+                                    currentStrokePoints.clear()
+                                }
+                                currentPath = null
+                                redrawTrigger++
+                            },
+                            onDragCancel = {
+                                currentStrokePoints.clear()
                                 currentPath = null
                                 redrawTrigger++
                             }
@@ -182,7 +250,7 @@ fun AnimalDoodleScreen(
                     drawPath(
                         path = path,
                         color = Color.Black,
-                        style = Stroke(
+                        style = ComposeStroke(
                             width = 8f,
                             cap = StrokeCap.Round,
                             join = StrokeJoin.Round
@@ -191,5 +259,43 @@ fun AnimalDoodleScreen(
                 }
             }
         }
+    }
+}
+
+private suspend fun ensureAutodrawModelDownloaded(): DigitalInkRecognitionModel {
+    val modelId = DigitalInkRecognitionModelIdentifier.fromLanguageTag("zxx-Zsym-x-autodraw")
+        ?: error("找不到 zxx-Zsym-x-autodraw 模型")
+    val model = DigitalInkRecognitionModel.builder(modelId).build()
+    val remoteModelManager = RemoteModelManager.getInstance()
+    val isDownloaded = remoteModelManager.isModelDownloaded(model).await()
+    if (!isDownloaded) {
+        remoteModelManager.download(model, DownloadConditions.Builder().build()).await()
+    }
+    return model
+}
+
+private suspend fun recognizeSketch(ink: Ink): String = withContext(Dispatchers.IO) {
+    val model = ensureAutodrawModelDownloaded()
+    val recognizer = DigitalInkRecognition.getClient(
+        DigitalInkRecognizerOptions.builder(model).build()
+    )
+    try {
+        val result = recognizer.recognize(ink).await()
+        result.candidates.firstOrNull()?.text ?: "unknown"
+    } finally {
+        recognizer.close()
+    }
+}
+
+private fun formatRecognitionMessage(
+    targetCode: String?,
+    predictedLabel: String
+): String {
+    val cleanPred = predictedLabel.trim()
+    if (targetCode == null) return "辨識結果: $cleanPred"
+    return if (cleanPred.equals(targetCode, ignoreCase = true)) {
+        "辨識結果: $cleanPred，答對了！"
+    } else {
+        "辨識結果: $cleanPred，與題目不符！"
     }
 }
